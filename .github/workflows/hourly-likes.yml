@@ -77,7 +77,7 @@ jobs:
             --auth-state auth-state.json \
             --seen-file state/seen.json \
             --summary-file state/last-run.json \
-            --keywords duolingo anki \
+            --keywords duolingo anki waddly hellotalk tandem ligu lingwa "app for vocabulary" \
             --limit 5 \
             "${args[@]}"
 
@@ -108,6 +108,8 @@ jobs:
                       f"- Already liked: {len(result.get('already_liked', []))}",
                       f"- Dry-run candidates: {len(result.get('candidates', []))}",
                   ])
+                  for reason, count in result.get("skipped", {}).items():
+                      lines.append(f"- Skipped ({reason}): {count}")
                   for error in result.get("errors", []):
                       lines.append(f"- Warning: {error}")
                   lines.append("")

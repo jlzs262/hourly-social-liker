@@ -11,10 +11,26 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
+from langdetect import DetectorFactory, LangDetectException, detect_langs
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
+DetectorFactory.seed = 0
+
 PLATFORMS = ("threads", "instagram")
+DEFAULT_KEYWORDS = (
+    "duolingo",
+    "anki",
+    "waddly",
+    "hellotalk",
+    "tandem",
+    "ligu",
+    "lingwa",
+    "app for vocabulary",
+)
+MAX_LIKES = 1000
+MIN_ENGLISH_CONFIDENCE = 0.75
+MAX_CANDIDATES_PER_PLATFORM = 100
 THREADS_BASE = "https://www.threads.com"
 INSTAGRAM_BASE = "https://www.instagram.com"
 CHALLENGE_MARKERS = (
@@ -55,7 +71,7 @@ def normalize_post_url(platform, href):
             return None
         path = path[: match.end()]
     else:
-        match = re.match(r"^/(?:p|reel)/[A-Za-z0-9_-]+", path)
+        match = re.match(r"^/p/[A-Za-z0-9_-]+", path)
         if not match or "instagram.com" not in parsed.netloc:
             return None
         path = match.group(0) + "/"
@@ -77,10 +93,105 @@ def search_urls(platform, keyword):
     encoded = quote(keyword)
     if platform == "threads":
         return [f"{THREADS_BASE}/search?q={encoded}&serp_type=recent"]
-    return [
-        f"{INSTAGRAM_BASE}/explore/search/keyword/?q={encoded}",
-        f"{INSTAGRAM_BASE}/explore/tags/{encoded}/",
+    urls = [f"{INSTAGRAM_BASE}/explore/search/keyword/?q={encoded}"]
+    if len(keyword.split()) == 1:
+        urls.append(f"{INSTAGRAM_BASE}/explore/tags/{encoded}/")
+    return urls
+
+
+def parse_compact_count(value):
+    """Parse an exact social count, returning None when it is not recognizable."""
+    if value is None:
+        return None
+    cleaned = value.strip().replace(",", "")
+    match = re.fullmatch(r"(?i)(\d+(?:\.\d+)?)\s*([KMB]?)", cleaned)
+    if not match:
+        return None
+    number, suffix = match.groups()
+    multiplier = {"": 1, "K": 1_000, "M": 1_000_000, "B": 1_000_000_000}[
+        suffix.upper()
     ]
+    return int(float(number) * multiplier)
+
+
+def classify_language(text):
+    if not text or len(re.sub(r"\W", "", text)) < 3:
+        return "language_unknown"
+    try:
+        languages = detect_langs(text)
+    except LangDetectException:
+        return "language_unknown"
+    if not languages:
+        return "language_unknown"
+    detected = languages[0]
+    if detected.lang == "en" and detected.prob >= MIN_ENGLISH_CONFIDENCE:
+        return "english"
+    return "non_english"
+
+
+def clean_threads_caption(text):
+    ignored = re.compile(
+        r"^(?:Translate|Top|View activity|\d+\s*/\s*\d+|[\d.,]+[KMB]?|"
+        r"\d{2}/\d{2}/\d{2,4}|Reply to .*)$",
+        re.IGNORECASE,
+    )
+    lines = [line.strip() for line in (text or "").splitlines()]
+    return "\n".join(line for line in lines if line and not ignored.fullmatch(line))
+
+
+def instagram_caption_from_metadata(page):
+    content = page.locator("meta[property='og:title']").first.get_attribute("content") or ""
+    match = re.match(r'^.*?\bon Instagram:\s*"(.*)"\s*$', content, re.DOTALL)
+    if match:
+        return match.group(1)
+    content = page.locator("meta[name='description']").first.get_attribute("content") or ""
+    match = re.match(r'^.*?:\s*"(.*)"\.\s*$', content, re.DOTALL)
+    return match.group(1) if match else ""
+
+
+def is_instagram_reel(page):
+    title = page.locator("meta[name='twitter:title']").first.get_attribute("content") or ""
+    return bool(re.search(r"\bInstagram\s+reels?\b", title, re.IGNORECASE))
+
+
+def post_caption(page, platform):
+    if platform == "threads":
+        container = page.locator("div[data-pressable-container='true']").first
+        return clean_threads_caption(container.inner_text(timeout=5000)) if container.count() else ""
+    heading = page.locator("article h1").first
+    if heading.count():
+        return heading.inner_text(timeout=5000)
+    article = page.locator("article").first
+    if article.count():
+        return article.inner_text(timeout=5000)
+    return instagram_caption_from_metadata(page)
+
+
+def extract_like_count(page, platform, button):
+    if platform == "threads":
+        text = (button.inner_text(timeout=5000) or "").strip()
+        text = re.sub(r"(?i)^(?:un)?like\s*", "", text).strip()
+        if not text:
+            return 0
+        return parse_compact_count(text)
+    metadata = page.locator("meta[name='description']").first.get_attribute(
+        "content", timeout=5000
+    ) or ""
+    match = re.match(r"(?i)([\d.,]+(?:\.\d+)?\s*[KMB]?)\s+likes?\b", metadata)
+    if match:
+        return parse_compact_count(match.group(1))
+    article = page.locator("article").first
+    if article.count():
+        text = article.inner_text(timeout=5000)
+        matches = re.findall(r"(?i)([\d.,]+(?:\.\d+)?\s*[KMB]?)\s+likes?\b", text)
+        if matches:
+            return parse_compact_count(matches[-1])
+    else:
+        text = page_text(page)
+    match = re.search(
+        r"(?i)([\d.,]+(?:\.\d+)?\s*[KMB]?)\s*\n\s*Liked by\b", text
+    )
+    return parse_compact_count(match.group(1)) if match else None
 
 
 def load_seen(path):
@@ -201,11 +312,21 @@ def like_post(page, platform, url, dry_run=False):
     page.goto(url, wait_until="domcontentloaded", timeout=45000)
     page.wait_for_timeout(2500)
     assert_usable(page)
+    if platform == "instagram" and is_instagram_reel(page):
+        return "reel"
     if like_button(page, unlike=True):
         return "already_liked"
     button = like_button(page)
     if not button:
         raise RuntimeError("No visible Like button; the page layout may have changed")
+    language = classify_language(post_caption(page, platform))
+    if language != "english":
+        return language
+    like_count = extract_like_count(page, platform, button)
+    if like_count is None:
+        return "like_count_unknown"
+    if like_count > MAX_LIKES:
+        return "too_popular"
     if dry_run:
         return "candidate"
     button.click(timeout=10000)
@@ -225,13 +346,25 @@ def process_platform(context, platform, keywords, limit, seen, seen_path, dry_ru
     require_session(context, platform)
     page = context.new_page()
     page.set_default_timeout(15000)
-    result = {"liked": [], "already_liked": [], "candidates": [], "errors": []}
+    result = {
+        "liked": [],
+        "already_liked": [],
+        "candidates": [],
+        "skipped": {},
+        "errors": [],
+    }
+    attempted = set()
+    examined = 0
     try:
         for keyword in keywords:
-            urls = collect_post_urls(page, platform, keyword, wanted=40)
+            urls = collect_post_urls(page, platform, keyword, wanted=15)
             for url in urls:
-                if url in seen[platform]:
+                if url in seen[platform] or url in attempted:
                     continue
+                if examined >= MAX_CANDIDATES_PER_PLATFORM:
+                    return result
+                attempted.add(url)
+                examined += 1
                 try:
                     outcome = like_post(page, platform, url, dry_run=dry_run)
                 except (AutomationBlocked, AuthenticationRequired):
@@ -245,6 +378,17 @@ def process_platform(context, platform, keywords, limit, seen, seen_path, dry_ru
                     result["already_liked"].append(url)
                     seen[platform][url] = utc_now()
                     save_seen(seen_path, seen)
+                elif outcome in {
+                    "non_english",
+                    "language_unknown",
+                    "reel",
+                    "too_popular",
+                    "like_count_unknown",
+                }:
+                    result["skipped"][outcome] = result["skipped"].get(outcome, 0) + 1
+                    if outcome in {"non_english", "reel", "too_popular"}:
+                        seen[platform][url] = utc_now()
+                        save_seen(seen_path, seen)
                 else:
                     result["liked"].append(url)
                     seen[platform][url] = utc_now()
@@ -264,7 +408,7 @@ def parse_args():
     parser.add_argument("--auth-state", default="auth-state.json")
     parser.add_argument("--seen-file", type=Path, default=Path("state/seen.json"))
     parser.add_argument("--summary-file", type=Path, default=Path("state/last-run.json"))
-    parser.add_argument("--keywords", nargs="+", default=["duolingo", "anki"])
+    parser.add_argument("--keywords", nargs="+", default=list(DEFAULT_KEYWORDS))
     parser.add_argument("--limit", type=int, default=5)
     parser.add_argument("--platforms", nargs="+", choices=PLATFORMS, default=PLATFORMS)
     parser.add_argument("--dry-run", action="store_true")
@@ -315,6 +459,7 @@ def main():
                         "liked": [],
                         "already_liked": [],
                         "candidates": [],
+                        "skipped": {},
                         "errors": [str(error)],
                     }
                     exit_code = 1
@@ -328,6 +473,7 @@ def main():
                             "new_likes": len(result["liked"]),
                             "already_liked": len(result["already_liked"]),
                             "dry_run_candidates": len(result["candidates"]),
+                            "skipped": result["skipped"],
                             "warnings": len(result["errors"]),
                         }
                     ),
