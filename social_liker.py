@@ -177,27 +177,32 @@ def post_is_from_today(page, platform, today=None, now=None):
                 delta = timedelta(**{unit_name: int(amount)})
                 posted_date = (now - delta).date()
     else:
-        metadata = page.locator("meta[name='description']").first.get_attribute(
-            "content", timeout=5000
-        ) or ""
+        metadata = meta_content(page, "meta[name='description']")
         posted_date = parse_instagram_post_date(metadata)
     if posted_date is None:
         return "date_unknown"
     return "today" if posted_date == today else "not_today"
 
 
+def meta_content(page, selector):
+    locator = page.locator(selector).first
+    if not locator.count():
+        return ""
+    return locator.get_attribute("content", timeout=5000) or ""
+
+
 def instagram_caption_from_metadata(page):
-    content = page.locator("meta[property='og:title']").first.get_attribute("content") or ""
+    content = meta_content(page, "meta[property='og:title']")
     match = re.match(r'^.*?\bon Instagram:\s*"(.*)"\s*$', content, re.DOTALL)
     if match:
         return match.group(1)
-    content = page.locator("meta[name='description']").first.get_attribute("content") or ""
+    content = meta_content(page, "meta[name='description']")
     match = re.match(r'^.*?:\s*"(.*)"\.\s*$', content, re.DOTALL)
     return match.group(1) if match else ""
 
 
 def is_instagram_reel(page):
-    title = page.locator("meta[name='twitter:title']").first.get_attribute("content") or ""
+    title = meta_content(page, "meta[name='twitter:title']")
     return bool(re.search(r"\bInstagram\s+reels?\b", title, re.IGNORECASE))
 
 
@@ -221,9 +226,7 @@ def extract_like_count(page, platform, button):
         if not text:
             return 0
         return parse_compact_count(text)
-    metadata = page.locator("meta[name='description']").first.get_attribute(
-        "content", timeout=5000
-    ) or ""
+    metadata = meta_content(page, "meta[name='description']")
     match = re.match(r"(?i)([\d.,]+(?:\.\d+)?\s*[KMB]?)\s+likes?\b", metadata)
     if match:
         return parse_compact_count(match.group(1))

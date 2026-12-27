@@ -125,10 +125,10 @@ class FilterTests(unittest.TestCase):
 
     def test_instagram_metadata_count_overrides_comment_counts(self):
         page = Mock()
+        page.locator.return_value.first.count.return_value = 1
         page.locator.return_value.first.get_attribute.return_value = (
             "11K likes, 94 comments - someone on Instagram"
         )
-        page.locator.return_value.first.count.return_value = 0
         page.locator.return_value.inner_text.return_value = "3 likes\nReply"
         self.assertEqual(extract_like_count(page, "instagram", Mock()), 11000)
 
@@ -149,6 +149,9 @@ class FilterTests(unittest.TestCase):
             "Someone (@someone) • Instagram photos and videos"
         )
         self.assertFalse(is_instagram_reel(page))
+        page.locator.return_value.first.count.return_value = 0
+        self.assertFalse(is_instagram_reel(page))
+        self.assertEqual(instagram_caption_from_metadata(page), "")
 
     def run_filtered_post(self, caption, count):
         page = Mock()
