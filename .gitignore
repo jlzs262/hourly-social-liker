@@ -1,0 +1,9 @@
+.venv/
+.playwright-browsers/
+.tools/
+__pycache__/
+*.pyc
+auth-state.json
+state/
+*.log
+.DS_Store

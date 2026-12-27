@@ -1,0 +1,119 @@
+name: Hourly Threads and Instagram likes
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Collect posts without liking
+        required: true
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hourly-social-likes
+  cancel-in-progress: false
+
+jobs:
+  like:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out project
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Restore seen-post state
+        uses: actions/cache/restore@v4
+        with:
+          path: state/seen.json
+          key: social-liker-seen-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            social-liker-seen-
+
+      - name: Install Python and Chromium
+        run: |
+          python -m pip install --disable-pip-version-check -r requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Prepare authenticated browser session
+        env:
+          SOCIAL_AUTH_STATE: ${{ secrets.SOCIAL_AUTH_STATE }}
+        shell: python
+        run: |
+          import json
+          import os
+          from pathlib import Path
+
+          raw = os.environ.get("SOCIAL_AUTH_STATE", "")
+          if not raw:
+              raise SystemExit("Add the SOCIAL_AUTH_STATE repository secret first.")
+          data = json.loads(raw)
+          if not isinstance(data, dict) or not isinstance(data.get("cookies"), list):
+              raise SystemExit("SOCIAL_AUTH_STATE is not valid Playwright storage state.")
+          Path("auth-state.json").write_text(json.dumps(data))
+
+      - name: Like matching posts
+        env:
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+        run: |
+          args=()
+          if [ "$DRY_RUN" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          python social_liker.py \
+            --auth-state auth-state.json \
+            --seen-file state/seen.json \
+            --summary-file state/last-run.json \
+            --keywords duolingo anki \
+            --limit 5 \
+            "${args[@]}"
+
+      - name: Publish run summary
+        if: always()
+        shell: python
+        run: |
+          import json
+          import os
+          from pathlib import Path
+
+          lines = ["# Hourly social liking", ""]
+          path = Path("state/last-run.json")
+          if not path.exists():
+              lines.append("The run ended before producing a result summary.")
+          else:
+              data = json.loads(path.read_text())
+              lines.extend([
+                  f"- Started: `{data.get('started_at', 'unknown')}`",
+                  f"- Finished: `{data.get('finished_at', 'not completed')}`",
+                  f"- Dry run: `{data.get('dry_run', False)}`",
+                  "",
+              ])
+              for platform, result in data.get("platforms", {}).items():
+                  lines.extend([
+                      f"## {platform.title()}",
+                      f"- New likes: **{len(result.get('liked', []))}**",
+                      f"- Already liked: {len(result.get('already_liked', []))}",
+                      f"- Dry-run candidates: {len(result.get('candidates', []))}",
+                  ])
+                  for error in result.get("errors", []):
+                      lines.append(f"- Warning: {error}")
+                  lines.append("")
+          Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text("\n".join(lines))
+
+      - name: Save seen-post state
+        if: always() && hashFiles('state/seen.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: state/seen.json
+          key: social-liker-seen-${{ github.run_id }}-${{ github.run_attempt }}
