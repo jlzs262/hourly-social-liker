@@ -113,6 +113,14 @@ jobs:
                   lines.append("")
           Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text("\n".join(lines))
 
+      - name: Preserve liked-post history
+        if: always() && hashFiles('state/last-run.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: liked-posts-${{ github.run_id }}
+          path: state/last-run.json
+          retention-days: 90
+
       - name: Save seen-post state
         if: always() && hashFiles('state/seen.json') != ''
         uses: actions/cache/save@v4

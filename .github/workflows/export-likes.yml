@@ -1,0 +1,39 @@
+name: Export liked post history
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Restore processed-post history
+        uses: actions/cache/restore@v4
+        with:
+          path: state/seen.json
+          key: social-liker-history-export-${{ github.run_id }}
+          restore-keys: |
+            social-liker-seen-
+
+      - name: Validate history
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          path = Path('state/seen.json')
+          if not path.exists():
+              raise SystemExit('No processed-post history is available yet.')
+          data = json.loads(path.read_text())
+          print({platform: len(urls) for platform, urls in data.items()})
+          PY
+
+      - name: Upload history
+        uses: actions/upload-artifact@v4
+        with:
+          name: liked-post-history
+          path: state/seen.json
+          retention-days: 90
