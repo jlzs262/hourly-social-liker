@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -15,6 +16,9 @@ from social_liker import (
     load_seen,
     normalize_post_url,
     parse_compact_count,
+    parse_instagram_post_date,
+    parse_threads_post_date,
+    post_is_from_today,
     save_seen,
     search_urls,
 )
@@ -78,6 +82,40 @@ class FilterTests(unittest.TestCase):
         self.assertEqual(classify_language(""), "language_unknown")
         self.assertEqual(classify_language("???"), "language_unknown")
 
+    def test_post_dates_must_match_current_day(self):
+        self.assertEqual(parse_threads_post_date("user\n12/27/26\nAnki"), date(2026, 12, 27))
+        self.assertEqual(
+            parse_instagram_post_date("user on December 27, 2026: \"Anki\". "),
+            date(2026, 12, 27),
+        )
+        self.assertIsNone(parse_threads_post_date("user\nno date\nAnki"))
+        page = Mock()
+        page.locator.return_value.first.get_attribute.return_value = (
+            "user on December 27, 2026: \"Anki\". "
+        )
+        self.assertEqual(
+            post_is_from_today(page, "instagram", today=date(2026, 12, 27)),
+            "today",
+        )
+        self.assertEqual(
+            post_is_from_today(page, "instagram", today=date(2026, 12, 28)),
+            "not_today",
+        )
+        page.locator.return_value.first.get_attribute.return_value = "no date"
+        self.assertEqual(
+            post_is_from_today(page, "instagram", today=date(2026, 12, 27)),
+            "date_unknown",
+        )
+
+    def test_threads_relative_dates_handle_midnight_correctly(self):
+        page = Mock()
+        page.locator.return_value.first.count.return_value = 1
+        page.locator.return_value.first.inner_text.return_value = "user\n30m\nAnki post"
+        now = datetime(2026, 12, 27, 0, 15)
+        self.assertEqual(post_is_from_today(page, "threads", now=now), "not_today")
+        page.locator.return_value.first.inner_text.return_value = "user\n10m\nAnki post"
+        self.assertEqual(post_is_from_today(page, "threads", now=now), "today")
+
     def test_instagram_alternate_visible_like_count(self):
         page = Mock()
         page.locator.return_value.first.get_attribute.return_value = ""
@@ -121,6 +159,7 @@ class FilterTests(unittest.TestCase):
             patch("social_liker.is_instagram_reel", return_value=False),
             patch("social_liker.like_button", side_effect=[None, button]),
             patch("social_liker.post_caption", return_value=caption),
+            patch("social_liker.post_is_from_today", return_value="today"),
             patch("social_liker.extract_like_count", return_value=count),
         ):
             return like_post(page, "instagram", page.url, dry_run=True)

@@ -7,8 +7,9 @@ import random
 import re
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 from langdetect import DetectorFactory, LangDetectException, detect_langs
@@ -30,7 +31,7 @@ DEFAULT_KEYWORDS = (
 )
 MAX_LIKES = 1000
 MIN_ENGLISH_CONFIDENCE = 0.75
-MAX_CANDIDATES_PER_PLATFORM = 100
+MAX_CANDIDATES_PER_PLATFORM = 50
 THREADS_BASE = "https://www.threads.com"
 INSTAGRAM_BASE = "https://www.instagram.com"
 CHALLENGE_MARKERS = (
@@ -137,6 +138,52 @@ def clean_threads_caption(text):
     )
     lines = [line.strip() for line in (text or "").splitlines()]
     return "\n".join(line for line in lines if line and not ignored.fullmatch(line))
+
+
+def parse_threads_post_date(text):
+    match = re.search(r"(?m)^(\d{2}/\d{2}/(?:\d{2}|\d{4}))$", text or "")
+    if not match:
+        return None
+    raw = match.group(1)
+    date_format = "%m/%d/%y" if len(raw.rsplit("/", 1)[-1]) == 2 else "%m/%d/%Y"
+    try:
+        return datetime.strptime(raw, date_format).date()
+    except ValueError:
+        return None
+
+
+def parse_instagram_post_date(metadata):
+    match = re.search(r"\bon ([A-Za-z]+ \d{1,2}, \d{4}):", metadata or "")
+    if not match:
+        return None
+    try:
+        return datetime.strptime(match.group(1), "%B %d, %Y").date()
+    except ValueError:
+        return None
+
+
+def post_is_from_today(page, platform, today=None, now=None):
+    now = now or datetime.now(ZoneInfo("Europe/Berlin"))
+    today = today or now.date()
+    if platform == "threads":
+        container = page.locator("div[data-pressable-container='true']").first
+        text = container.inner_text(timeout=5000) if container.count() else ""
+        posted_date = parse_threads_post_date(text)
+        if posted_date is None:
+            relative = re.search(r"(?m)^(\d+)([smh])$", text or "")
+            if relative:
+                amount, unit = relative.groups()
+                unit_name = {"s": "seconds", "m": "minutes", "h": "hours"}[unit]
+                delta = timedelta(**{unit_name: int(amount)})
+                posted_date = (now - delta).date()
+    else:
+        metadata = page.locator("meta[name='description']").first.get_attribute(
+            "content", timeout=5000
+        ) or ""
+        posted_date = parse_instagram_post_date(metadata)
+    if posted_date is None:
+        return "date_unknown"
+    return "today" if posted_date == today else "not_today"
 
 
 def instagram_caption_from_metadata(page):
@@ -322,6 +369,9 @@ def like_post(page, platform, url, dry_run=False):
     language = classify_language(post_caption(page, platform))
     if language != "english":
         return language
+    date_status = post_is_from_today(page, platform)
+    if date_status != "today":
+        return date_status
     like_count = extract_like_count(page, platform, button)
     if like_count is None:
         return "like_count_unknown"
@@ -381,12 +431,14 @@ def process_platform(context, platform, keywords, limit, seen, seen_path, dry_ru
                 elif outcome in {
                     "non_english",
                     "language_unknown",
+                    "not_today",
+                    "date_unknown",
                     "reel",
                     "too_popular",
                     "like_count_unknown",
                 }:
                     result["skipped"][outcome] = result["skipped"].get(outcome, 0) + 1
-                    if outcome in {"non_english", "reel", "too_popular"}:
+                    if outcome in {"non_english", "not_today", "reel", "too_popular"}:
                         seen[platform][url] = utc_now()
                         save_seen(seen_path, seen)
                 else:
